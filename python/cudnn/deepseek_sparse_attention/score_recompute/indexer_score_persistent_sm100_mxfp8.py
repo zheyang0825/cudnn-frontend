@@ -611,10 +611,10 @@ class IndexerScorePersistentSm100Mxfp8:
             )
             full_fragment = thr_mma.make_fragment_C(thr_mma.partition_shape_C(self.mma_tiler[:2]))
             full_tmem_ref = cute.make_tensor(full_tmem_ptr, full_fragment.layout)
-            q_tmem_half_ref = cute.make_tensor(
+            q_tmem_ref = cute.make_tensor(
                 full_tmem_ref.iterator,
                 cute.make_layout(
-                    ((self.MMA_M, self.HEADS // 2), 1, 1),
+                    ((self.MMA_M, self.HEADS), 1, 1),
                     stride=full_tmem_ref.layout.stride,
                 ),
             )
@@ -622,11 +622,10 @@ class IndexerScorePersistentSm100Mxfp8:
                 tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(16)),
                 Float32,
             )
-            thr_tmem_load = tcgen05.make_tmem_copy(tmem_load_atom, q_tmem_half_ref).get_slice(tidx_wg)
+            thr_tmem_load = tcgen05.make_tmem_copy(tmem_load_atom, q_tmem_ref).get_slice(tidx_wg)
             tScS = thr_tmem_load.partition_D(thr_mma.partition_C(cS))
-            tSrS_shape = thr_tmem_load.partition_D(cute.make_identity_tensor(q_tmem_half_ref.shape)).shape
-            tSrS_lo = cute.make_rmem_tensor(tSrS_shape, Float32)
-            tSrS_hi = cute.make_rmem_tensor(tSrS_shape, Float32)
+            tSrS_shape = thr_tmem_load.partition_D(cute.make_identity_tensor(q_tmem_ref.shape)).shape
+            tSrS = cute.make_rmem_tensor(tSrS_shape, Float32)
             rWeights = cute.make_rmem_tensor((self.Q_ROWS,), Float32)
 
             while q_block < num_q_blocks:
@@ -652,23 +651,11 @@ class IndexerScorePersistentSm100Mxfp8:
                             mem_space=cute.AddressSpace.tmem,
                             assumed_align=16,
                         )
-                        tStS_cur = cute.make_tensor(tmem_ptr_cur, q_tmem_half_ref.layout)
+                        tStS_cur = cute.make_tensor(tmem_ptr_cur, q_tmem_ref.layout)
                         cute.copy(
                             thr_tmem_load,
                             thr_tmem_load.partition_S(tStS_cur),
-                            tSrS_lo,
-                        )
-                        tmem_ptr_cur_hi = cute.make_ptr(
-                            Float32,
-                            tmem_stage * self.MMA_N + qi * self.HEADS + self.HEADS // 2,
-                            mem_space=cute.AddressSpace.tmem,
-                            assumed_align=16,
-                        )
-                        tStS_cur_hi = cute.make_tensor(tmem_ptr_cur_hi, q_tmem_half_ref.layout)
-                        cute.copy(
-                            thr_tmem_load,
-                            thr_tmem_load.partition_S(tStS_cur_hi),
-                            tSrS_hi,
+                            tSrS,
                         )
                         cute.arch.fence_view_async_tmem_load()
                         if cutlass.const_expr(qi == self.BLOCK_Q - 1):
@@ -686,16 +673,10 @@ class IndexerScorePersistentSm100Mxfp8:
                             w1 = w0 + 1
                             w2 = w0 + 2
                             w3 = w0 + 3
-                            if cutlass.const_expr(hj < self.HEADS // 8):
-                                a0 = tSrS_lo[idx0]
-                                a1 = tSrS_lo[idx1]
-                                a2 = tSrS_lo[idx2]
-                                a3 = tSrS_lo[idx3]
-                            else:
-                                a0 = tSrS_hi[idx0 - self.HEADS // 2]
-                                a1 = tSrS_hi[idx1 - self.HEADS // 2]
-                                a2 = tSrS_hi[idx2 - self.HEADS // 2]
-                                a3 = tSrS_hi[idx3 - self.HEADS // 2]
+                            a0 = tSrS[idx0]
+                            a1 = tSrS[idx1]
+                            a2 = tSrS[idx2]
+                            a3 = tSrS[idx3]
                             relu2_01 = add_packed_f32x2(
                                 (a0, a1),
                                 (cute.math.abs(a0), cute.math.abs(a1)),
