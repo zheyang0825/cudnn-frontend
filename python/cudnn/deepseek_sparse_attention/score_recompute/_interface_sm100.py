@@ -158,16 +158,15 @@ def _dense_indexer_score_persistent_mxfp8(
                 options=compile_options("--opt-level 3", gpu_arch=gpu_arch),
             )
 
-        with torch.cuda.nvtx.range("dense_indexer_score_persistent_mxfp8"):
-            _dense_indexer_score_persistent_mxfp8.compile_cache[compile_key](
-                q_flat,
-                q_scale_flat,
-                k,
-                k_scale_raw,
-                weights_flat,
-                out,
-                current_stream,
-            )
+        _dense_indexer_score_persistent_mxfp8.compile_cache[compile_key](
+            q_flat,
+            q_scale_flat,
+            k,
+            k_scale_raw,
+            weights_flat,
+            out,
+            current_stream,
+        )
     return out
 
 
