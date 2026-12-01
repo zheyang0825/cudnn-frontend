@@ -41,7 +41,10 @@ def test_DSA_persistent_mxfp8_scorer_matches_dequant_reference():
     rows, dim, blocks = 4, 128, 256
     q, k, weights, q_scale, k_scale, q_scale_raw, k_scale_raw, out = _make_problem(rows, blocks, seed=29)
 
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    producer = torch.cuda.current_stream()
+    launch_stream = torch.cuda.Stream()
+    launch_stream.wait_stream(producer)
+    stream = cuda.CUstream(launch_stream.cuda_stream)
     actual = _dense_indexer_score_persistent_mxfp8(
         q,
         k,
@@ -51,6 +54,7 @@ def test_DSA_persistent_mxfp8_scorer_matches_dequant_reference():
         out=out,
         current_stream=stream,
     )
+    producer.wait_stream(launch_stream)
     q_dequant = q.float() * expand_mxfp8_scale(q_scale, dim)
     k_dequant = k.float() * expand_mxfp8_scale(k_scale, dim)
     expected = (torch.einsum("rhd,nd->rhn", q_dequant, k_dequant).relu() * weights.unsqueeze(-1)).sum(dim=1)
