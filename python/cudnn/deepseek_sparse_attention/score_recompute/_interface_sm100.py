@@ -151,10 +151,11 @@ def _dense_indexer_score_persistent_mxfp8(
         gpu_arch,
         num_sms,
     )
-    with _torch_stream_context(current_stream, q.device):
-        if compile_key not in _dense_indexer_score_persistent_mxfp8.compile_cache:
+    compiled = _dense_indexer_score_persistent_mxfp8.compile_cache.get(compile_key)
+    if compiled is None:
+        with _torch_stream_context(current_stream, q.device):
             kernel = IndexerScorePersistentSm100Mxfp8(num_sms=num_sms)
-            _dense_indexer_score_persistent_mxfp8.compile_cache[compile_key] = cute.compile(
+            compiled = cute.compile(
                 kernel,
                 to_cute_tensor(q_flat),
                 to_cute_tensor(q_scale_flat),
@@ -165,16 +166,17 @@ def _dense_indexer_score_persistent_mxfp8(
                 current_stream,
                 options=compile_options("--opt-level 3", gpu_arch=gpu_arch),
             )
+        _dense_indexer_score_persistent_mxfp8.compile_cache[compile_key] = compiled
 
-        _dense_indexer_score_persistent_mxfp8.compile_cache[compile_key](
-            q_flat,
-            q_scale_flat,
-            k,
-            k_scale_raw,
-            weights_flat,
-            out,
-            current_stream,
-        )
+    compiled(
+        q_flat,
+        q_scale_flat,
+        k,
+        k_scale_raw,
+        weights_flat,
+        out,
+        current_stream,
+    )
     return out
 
 
