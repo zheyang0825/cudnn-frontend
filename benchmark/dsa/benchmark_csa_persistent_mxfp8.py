@@ -156,7 +156,7 @@ def main() -> None:
     cudnn_scores = None if args.skip_cudnn else run_cudnn().view(args.rows, args.blocks).clone()
     expected = run_deepgemm()
     torch.cuda.synchronize()
-    print(f"capability={torch.cuda.get_device_capability()} sms={torch.cuda.get_device_properties(0).multi_processor_count}")
+    print(f"capability={torch.cuda.get_device_capability(q.device)} sms={torch.cuda.get_device_properties(q.device).multi_processor_count}")
     print(f"shape=rows:{args.rows} heads:{heads} dim:{dim} blocks:{args.blocks}")
     print(f"persistent_vs_deepgemm_bitwise_equal={torch.equal(actual, expected)}")
     print(f"persistent_vs_deepgemm_max_abs_error={(actual - expected).abs().max().item():.9g}")

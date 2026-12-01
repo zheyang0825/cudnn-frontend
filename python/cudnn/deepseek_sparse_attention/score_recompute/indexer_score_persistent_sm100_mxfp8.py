@@ -1,5 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025 DeepSeek
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT
+# Modifications Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Modifications are licensed under Apache-2.0. Pre-existing code retains its
+# MIT terms; see LICENSING.md and THIRD_PARTY_LICENSES.txt.
 
 """Persistent full-tile SM100 MXFP8 indexer scorer in CuTeDSL.
 
