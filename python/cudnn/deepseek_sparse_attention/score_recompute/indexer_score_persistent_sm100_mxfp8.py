@@ -30,7 +30,6 @@ from cutlass.experimental import primitives as nvvm
 from cutlass.pipeline import (
     Agent,
     CooperativeGroup,
-    PipelineTmaAsync,
     PipelineTmaUmma,
     pipeline_init_arrive,
     pipeline_init_wait,
@@ -337,19 +336,6 @@ class IndexerScorePersistentSm100Mxfp8:
             cute.make_layout(self.cluster_shape_mnk),
             (tiled_mma.thr_id.shape,),
         )
-        # Q, scales, and weights remain live until one MMA warp and eight math
-        # warps finish the tile.  PipelineTmaAsync contributes one empty-arrive
-        # per consumer warp; PipelineTmaUmma would contribute tcgen05 commits
-        # and cannot represent the eight ordinary math-warp consumers.
-        pipeline_Q = PipelineTmaAsync.create(
-            barrier_storage=q_mbar_ptr,
-            num_stages=self.Q_STAGES,
-            producer_group=CooperativeGroup(Agent.Thread, 1),
-            consumer_group=CooperativeGroup(Agent.Thread, 9),
-            tx_count=self.tma_copy_bytes["Q"],
-            cta_layout_vmnk=cluster_layout_vmnk,
-            defer_sync=True,
-        )
         pipeline_K = PipelineTmaUmma.create(
             barrier_storage=k_mbar_ptr,
             num_stages=self.KV_STAGES,
@@ -361,6 +347,9 @@ class IndexerScorePersistentSm100Mxfp8:
         )
 
         if warp_idx == 0:
+            for stage in cutlass.range_constexpr(self.Q_STAGES):
+                cute.arch.mbarrier_init(q_mbar_ptr + stage, 1)
+                cute.arch.mbarrier_init(q_mbar_ptr + self.Q_STAGES + stage, 9)
             cpasync.prefetch_descriptor(tma_atom_Q)
             cpasync.prefetch_descriptor(tma_atom_QScale)
             cpasync.prefetch_descriptor(tma_atom_K)
@@ -375,11 +364,23 @@ class IndexerScorePersistentSm100Mxfp8:
         cute.arch.sync_threads()
         pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk)
 
+        # Mark every Q stage empty before its first producer acquire.  The nine
+        # arrivals are one elected lane from the MMA consumer warp and each of
+        # the eight math consumer warps, matching every later release phase.
+        if warp_idx == 2:
+            if lane_idx == 0:
+                for stage in cutlass.range_constexpr(self.Q_STAGES):
+                    cute.arch.mbarrier_arrive(q_mbar_ptr + self.Q_STAGES + stage)
+        elif warp_group_idx != 0:
+            if lane_idx == 0:
+                for stage in cutlass.range_constexpr(self.Q_STAGES):
+                    cute.arch.mbarrier_arrive(q_mbar_ptr + self.Q_STAGES + stage)
+        cute.arch.sync_threads()
+
         if warp_idx == 2:
             tmem_alloc(tmem_holding_ptr, self.TMEM_COLS, nvvm.CTAGroup.CTA_1)
         cute.arch.sync_threads()
 
-        q_producer, q_consumer = pipeline_Q.make_participants()
         k_producer, k_consumer = pipeline_K.make_participants()
 
         sQ_tile = SmemTile(
@@ -420,10 +421,20 @@ class IndexerScorePersistentSm100Mxfp8:
 
             if warp_idx == 0:
                 q_block = block_idx
+                q_stage = Int32(0)
+                q_phase = Int32(0)
                 while q_block < num_q_blocks:
-                    q_handle = q_producer.acquire_and_advance()
+                    cute.arch.mbarrier_wait(
+                        q_mbar_ptr + self.Q_STAGES + q_stage,
+                        q_phase,
+                    )
+                    if nvvm.elect_sync():
+                        nvvm.mbarrier_arrive_expect_tx(
+                            q_mbar_ptr + q_stage,
+                            self.tma_copy_bytes["Q"],
+                        )
                     gQ = cute.local_tile(mQ, (self.Q_ROWS, self.HEAD_DIM), (q_block, 0))
-                    sQ_stage = sQ[None, None, None, q_handle.index]
+                    sQ_stage = sQ[None, None, None, q_stage]
                     load_Q, _, _ = copy_utils.tma_get_copy_fn(
                         tma_atom_Q,
                         0,
@@ -432,10 +443,10 @@ class IndexerScorePersistentSm100Mxfp8:
                         sQ_stage,
                         single_stage=True,
                     )
-                    load_Q(tma_bar_ptr=q_handle.barrier)
+                    load_Q(tma_bar_ptr=q_mbar_ptr + q_stage)
 
                     gQScale = cute.local_tile(mQScale, (self.Q_ROWS,), (q_block,))
-                    sQScale_stage = sQScale[None, q_handle.index]
+                    sQScale_stage = sQScale[None, q_stage]
                     load_QScale, _, _ = copy_utils.tma_get_copy_fn(
                         tma_atom_QScale,
                         0,
@@ -444,10 +455,10 @@ class IndexerScorePersistentSm100Mxfp8:
                         sQScale_stage,
                         single_stage=True,
                     )
-                    load_QScale(tma_bar_ptr=q_handle.barrier)
+                    load_QScale(tma_bar_ptr=q_mbar_ptr + q_stage)
 
                     gWeights = cute.local_tile(mWeights, (self.Q_ROWS,), (q_block,))
-                    sWeights_stage = sWeights[None, q_handle.index]
+                    sWeights_stage = sWeights[None, q_stage]
                     load_Weights, _, _ = copy_utils.tma_get_copy_fn(
                         tma_atom_Weights,
                         0,
@@ -456,9 +467,12 @@ class IndexerScorePersistentSm100Mxfp8:
                         sWeights_stage,
                         single_stage=True,
                     )
-                    load_Weights(tma_bar_ptr=q_handle.barrier)
+                    load_Weights(tma_bar_ptr=q_mbar_ptr + q_stage)
+                    q_stage = q_stage + Int32(1)
+                    if q_stage >= Int32(self.Q_STAGES):
+                        q_stage = q_stage - Int32(self.Q_STAGES)
+                        q_phase = q_phase ^ Int32(1)
                     q_block = q_block + grid_stride
-                q_producer.tail()
 
             elif warp_idx == 1:
                 q_block = block_idx
@@ -520,18 +534,20 @@ class IndexerScorePersistentSm100Mxfp8:
                     scale_vec_size=nvvm.Tcgen05MMAScaleVecSize.BLOCK32,
                 )
                 q_block = block_idx
+                q_stage = Int32(0)
+                q_phase = Int32(0)
                 tmem_stage = Int32(0)
                 tmem_phase = Int32(0)
                 while q_block < num_q_blocks:
-                    q_handle = q_consumer.wait_and_advance()
-                    q_sf_base = q_handle.index * self.Q_ROWS
+                    cute.arch.mbarrier_wait(q_mbar_ptr + q_stage, q_phase)
+                    q_sf_base = q_stage * self.Q_ROWS
                     q_sf_values = [sQScale_raw[q_sf_base + i * 32 + lane_idx] for i in range(4)]
                     cute.arch.sync_warp()
                     for i in cutlass.range_constexpr(4):
                         sQScale_raw[q_sf_base + lane_idx * 4 + i] = q_sf_values[i]
                     cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
-                    q_sf_desc = sQSF_tile[q_handle.index].desc()
+                    q_sf_desc = sQSF_tile[q_stage].desc()
                     if nvvm.elect_sync():
                         nvvm.tcgen05_cp(
                             nvvm.Tcgen05CpShape.SHAPE_32X128B,
@@ -570,7 +586,7 @@ class IndexerScorePersistentSm100Mxfp8:
                             mma_ss(
                                 mma_desc,
                                 sK_tile[k_handle.index].shifted(lane * self.MMA_M * self.HEAD_DIM).desc(),
-                                sQ_tile[q_handle.index].desc(),
+                                sQ_tile[q_stage].desc(),
                                 tmem_raw.subview(tmem_stage * self.MMA_N),
                                 tmem_sf_a=tmem_raw.subview(self.TMEM_SF_K + lane * 4),
                                 tmem_sf_b=tmem_raw.subview(self.TMEM_SF_Q),
@@ -587,7 +603,12 @@ class IndexerScorePersistentSm100Mxfp8:
                                 tmem_phase = tmem_phase ^ Int32(1)
                         k_handle.release()
                         kv_split = kv_split + Int32(1)
-                    q_handle.release()
+                    if lane_idx == 0:
+                        cute.arch.mbarrier_arrive(q_mbar_ptr + self.Q_STAGES + q_stage)
+                    q_stage = q_stage + Int32(1)
+                    if q_stage >= Int32(self.Q_STAGES):
+                        q_stage = q_stage - Int32(self.Q_STAGES)
+                        q_phase = q_phase ^ Int32(1)
                     q_block = q_block + grid_stride
 
                 MBarrier(tmem_dealloc_ptr, stages=1, init_count=2).wait(Int32(0))
@@ -598,6 +619,8 @@ class IndexerScorePersistentSm100Mxfp8:
             math_wg = warp_group_idx - Int32(1)
             tidx_wg = tidx % self.WARPGROUP_SIZE
             q_block = block_idx
+            q_stage = Int32(0)
+            q_phase = Int32(0)
             tmem_stage = math_wg
             tmem_phase = Int32(0)
 
@@ -629,9 +652,9 @@ class IndexerScorePersistentSm100Mxfp8:
             rWeights = cute.make_rmem_tensor((self.Q_ROWS,), Float32)
 
             while q_block < num_q_blocks:
-                q_handle = q_consumer.wait_and_advance()
+                cute.arch.mbarrier_wait(q_mbar_ptr + q_stage, q_phase)
                 sWeights_stage = cute.make_tensor(
-                    sWeights.iterator + q_handle.index * self.Q_ROWS,
+                    sWeights.iterator + q_stage * self.Q_ROWS,
                     cute.make_layout((self.Q_ROWS,)),
                 )
                 cute.autovec_copy(sWeights_stage, rWeights)
@@ -704,7 +727,12 @@ class IndexerScorePersistentSm100Mxfp8:
                         tmem_phase = tmem_phase ^ Int32(1)
                     kv_split = kv_split + Int32(1)
 
-                q_handle.release()
+                if lane_idx == 0:
+                    cute.arch.mbarrier_arrive(q_mbar_ptr + self.Q_STAGES + q_stage)
+                q_stage = q_stage + Int32(1)
+                if q_stage >= Int32(self.Q_STAGES):
+                    q_stage = q_stage - Int32(self.Q_STAGES)
+                    q_phase = q_phase ^ Int32(1)
                 q_block = q_block + grid_stride
 
             if warp_idx % 4 == 3:
