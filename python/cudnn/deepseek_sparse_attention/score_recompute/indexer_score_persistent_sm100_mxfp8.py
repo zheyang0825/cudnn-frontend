@@ -67,6 +67,9 @@ class IndexerScorePersistentSm100Mxfp8:
     TMEM_STAGES = 3
     THREADS = 384
     WARPGROUP_SIZE = 128
+    MATH_WARPGROUPS = 2
+    SPECIAL_WARPGROUP = MATH_WARPGROUPS
+    SPECIAL_WARP_START = SPECIAL_WARPGROUP * (WARPGROUP_SIZE // 32)
     SPECIAL_REGS = 56
     MATH_REGS = 224
     TMEM_SF_Q = Q_ROWS * TMEM_STAGES
@@ -345,7 +348,7 @@ class IndexerScorePersistentSm100Mxfp8:
             defer_sync=True,
         )
 
-        if warp_idx == 0:
+        if warp_idx == self.SPECIAL_WARP_START:
             cpasync.prefetch_descriptor(tma_atom_Q)
             cpasync.prefetch_descriptor(tma_atom_QScale)
             cpasync.prefetch_descriptor(tma_atom_K)
@@ -360,7 +363,7 @@ class IndexerScorePersistentSm100Mxfp8:
         cute.arch.sync_threads()
         pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk)
 
-        if warp_idx == 2:
+        if warp_idx == self.SPECIAL_WARP_START + 2:
             tmem_alloc(tmem_holding_ptr, self.TMEM_COLS, nvvm.CTAGroup.CTA_1)
         cute.arch.sync_threads()
 
@@ -400,10 +403,10 @@ class IndexerScorePersistentSm100Mxfp8:
             layout=0,
         )
 
-        if warp_group_idx == 0:
+        if warp_group_idx == self.SPECIAL_WARPGROUP:
             cute.arch.setmaxregister_decrease(self.SPECIAL_REGS)
 
-            if warp_idx == 0:
+            if warp_idx == self.SPECIAL_WARP_START:
                 q_block = block_idx
                 while q_block < num_q_blocks:
                     q_handle = q_producer.acquire_and_advance()
@@ -445,7 +448,7 @@ class IndexerScorePersistentSm100Mxfp8:
                     q_block = q_block + grid_stride
                 q_producer.tail()
 
-            elif warp_idx == 1:
+            elif warp_idx == self.SPECIAL_WARP_START + 1:
                 q_block = block_idx
                 while q_block < num_q_blocks:
                     kv_split = Int32(0)
@@ -480,7 +483,7 @@ class IndexerScorePersistentSm100Mxfp8:
                     q_block = q_block + grid_stride
                 k_producer.tail()
 
-            elif warp_idx == 2:
+            elif warp_idx == self.SPECIAL_WARP_START + 2:
                 tmem_raw = nvvm.make_tmem_ptr(tmem_holding_ptr.load(), cutlass.Int8)
                 idesc = nvvm.Tcgen05MxInstrDesc.build(
                     a_dtype=self.k_dtype,
@@ -580,7 +583,7 @@ class IndexerScorePersistentSm100Mxfp8:
 
         else:
             cute.arch.setmaxregister_increase(self.MATH_REGS)
-            math_wg = warp_group_idx - Int32(1)
+            math_wg = warp_group_idx
             tidx_wg = tidx % self.WARPGROUP_SIZE
             q_block = block_idx
             tmem_stage = math_wg
