@@ -14,6 +14,7 @@ Orchestrates compilation, caching, and kernel dispatch for:
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -58,6 +59,13 @@ torch2cute_dtype_map = {
 _SM100_SMEM_BYTES = 227 * 1024
 
 
+@lru_cache(maxsize=None)
+def _persistent_mxfp8_device_config(device_index: int) -> tuple[tuple[int, int], str, int]:
+    """Return immutable scorer launch facts for one CUDA device ordinal."""
+    capability = tuple(torch.cuda.get_device_capability(device_index))
+    return capability, gpu_arch_flag(device_index), torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
 def _dense_indexer_score_persistent_mxfp8(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -87,7 +95,9 @@ def _dense_indexer_score_persistent_mxfp8(
         current_stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
     else:
         current_stream = _resolve_stream(current_stream)
-    if torch.cuda.get_device_capability(q.device) != (10, 0):
+    device_index = q.device.index
+    capability, gpu_arch, num_sms = _persistent_mxfp8_device_config(device_index)
+    if capability != (10, 0):
         raise NotImplementedError("persistent MXFP8 scorer currently requires SM100")
     if q.dtype != torch.float8_e4m3fn or k.dtype != torch.float8_e4m3fn:
         raise TypeError("q and k must be torch.float8_e4m3fn")
@@ -135,11 +145,9 @@ def _dense_indexer_score_persistent_mxfp8(
     q_flat = q.view(rows * 32, 128)
     weights_flat = weights.view(rows * 32)
     q_scale_flat = q_scale_raw.view(rows * 32)
-    gpu_arch = gpu_arch_flag(q.device)
-    num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
     compile_key = (
         "persistent_mxfp8_h32_d128",
-        q.device.index,
+        device_index,
         gpu_arch,
         num_sms,
     )
