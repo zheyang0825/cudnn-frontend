@@ -64,6 +64,7 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=50)
     parser.add_argument("--profile-backend", choices=("persistent", "cudnn", "deepgemm"))
     parser.add_argument("--reverse-order", action="store_true", help="time the three backends in reverse order")
+    parser.add_argument("--skip-cudnn", action="store_true", help="omit the current cuDNN FE scorer comparison")
     args = parser.parse_args()
 
     if args.rows % 4:
@@ -98,7 +99,7 @@ def main() -> None:
     weights_bf16 = torch.randn((args.rows, heads), device="cuda", dtype=torch.bfloat16)
     weights_fp32 = weights_bf16.float()
     persistent_out = torch.empty((args.rows, args.blocks), device="cuda", dtype=torch.float32)
-    cudnn_out = torch.empty((1, args.rows, args.blocks), device="cuda", dtype=torch.float32)
+    cudnn_out = None if args.skip_cudnn else torch.empty((1, args.rows, args.blocks), device="cuda", dtype=torch.float32)
     starts = torch.zeros((args.rows,), device="cuda", dtype=torch.int32)
     ends = torch.full((args.rows,), args.blocks, device="cuda", dtype=torch.int32)
     q_causal_offsets = torch.tensor([args.blocks * ratio - 1], device="cuda", dtype=torch.int32)
@@ -107,8 +108,9 @@ def main() -> None:
     q_bshd = q.unsqueeze(0)
     k_bshd = k.view(1, args.blocks, 1, dim)
     weights_bshd = weights_bf16.unsqueeze(0)
-    q_scale_cudnn = pack_q_scale_bshd(q_scale_logical.unsqueeze(0), qhead_per_kv_head=heads, stream=stream)
-    k_scale_cudnn = pack_k_scale_bshd(k_scale_logical.view(1, args.blocks, 1, sf_groups), stream=stream)
+    if not args.skip_cudnn:
+        q_scale_cudnn = pack_q_scale_bshd(q_scale_logical.unsqueeze(0), qhead_per_kv_head=heads, stream=stream)
+        k_scale_cudnn = pack_k_scale_bshd(k_scale_logical.view(1, args.blocks, 1, sf_groups), stream=stream)
 
     def run_persistent():
         return _dense_indexer_score_persistent_mxfp8(
@@ -122,6 +124,8 @@ def main() -> None:
         )
 
     def run_cudnn():
+        if args.skip_cudnn:
+            raise RuntimeError("cuDNN FE comparison was disabled with --skip-cudnn")
         return dsa.indexer_forward_wrapper(
             q_bshd,
             k_bshd,
@@ -149,20 +153,24 @@ def main() -> None:
         )
 
     actual = run_persistent().clone()
-    cudnn_scores = run_cudnn().view(args.rows, args.blocks).clone()
+    cudnn_scores = None if args.skip_cudnn else run_cudnn().view(args.rows, args.blocks).clone()
     expected = run_deepgemm()
     torch.cuda.synchronize()
     print(f"capability={torch.cuda.get_device_capability()} sms={torch.cuda.get_device_properties(0).multi_processor_count}")
     print(f"shape=rows:{args.rows} heads:{heads} dim:{dim} blocks:{args.blocks}")
     print(f"persistent_vs_deepgemm_bitwise_equal={torch.equal(actual, expected)}")
     print(f"persistent_vs_deepgemm_max_abs_error={(actual - expected).abs().max().item():.9g}")
-    print(f"persistent_vs_cudnn_max_abs_error={(actual - cudnn_scores).abs().max().item():.9g}")
+    if cudnn_scores is not None:
+        print(f"persistent_vs_cudnn_max_abs_error={(actual - cudnn_scores).abs().max().item():.9g}")
 
     functions = {
         "persistent": run_persistent,
-        "cudnn": run_cudnn,
         "deepgemm": run_deepgemm,
     }
+    if not args.skip_cudnn:
+        functions["cudnn"] = run_cudnn
+    if args.profile_backend not in functions and args.profile_backend is not None:
+        raise ValueError(f"profile backend {args.profile_backend!r} is disabled")
     if args.profile_backend is not None:
         profile_fn = functions[args.profile_backend]
         for _ in range(args.warmup):
@@ -182,7 +190,8 @@ def main() -> None:
         median, samples = _time_ms(functions[name], warmup=args.warmup, repeats=args.repeats)
         timings[name] = median
         print(f"{name}_ms={median:.6f} min={min(samples):.6f} max={max(samples):.6f}")
-    print(f"persistent_over_cudnn={timings['persistent'] / timings['cudnn']:.4f}x")
+    if "cudnn" in timings:
+        print(f"persistent_over_cudnn={timings['persistent'] / timings['cudnn']:.4f}x")
     print(f"persistent_over_deepgemm={timings['persistent'] / timings['deepgemm']:.4f}x")
 
 
