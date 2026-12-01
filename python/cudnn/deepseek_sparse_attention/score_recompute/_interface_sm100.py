@@ -35,6 +35,7 @@ from ._block_scaled import (
     validate_indexer_precision,
     validate_sf_vec_size,
 )
+from .indexer_score_persistent_sm100_mxfp8 import IndexerScorePersistentSm100Mxfp8
 from cudnn.deepseek_sparse_attention.utils.compiler import compile_options, gpu_arch_flag
 from cudnn.deepseek_sparse_attention.utils.runtime import (
     ceil_div as _ceil_div,
@@ -55,6 +56,122 @@ torch2cute_dtype_map = {
 # memory per block.  Budgeting the nominal 228 KiB asks the driver to launch an
 # impossible 233472-byte kernel at H128/D512.
 _SM100_SMEM_BYTES = 227 * 1024
+
+
+def _dense_indexer_score_persistent_mxfp8(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    q_scale_raw: torch.Tensor,
+    k_scale_raw: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    current_stream: Optional[cuda.CUstream] = None,
+) -> torch.Tensor:
+    """Run the persistent full-tile H32/D128 MXFP8 scorer specialization.
+
+    This is an internal, allocation-free ABI for benchmarking and staged
+    integration.  It consumes raw packed-int32 E8M0 scales and FP32 weights,
+    and computes the full score matrix without causal masking, sequence
+    offsets, or an ``sm_scale``.
+
+    Shapes are ``q=(rows, 32, 128)``, ``k=(blocks, 128)``,
+    ``weights/q_scale_raw=(rows, 32)``, ``k_scale_raw=(blocks,)``, and
+    ``out=(rows, blocks)``.  The first specialization requires rows divisible
+    by four and blocks divisible by 256 so every TMA tile is in bounds.
+    """
+
+    if not q.is_cuda:
+        raise ValueError("q must be on a CUDA device")
+    if current_stream is None:
+        current_stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
+    else:
+        current_stream = _resolve_stream(current_stream)
+    if torch.cuda.get_device_capability(q.device) != (10, 0):
+        raise NotImplementedError("persistent MXFP8 scorer currently requires SM100")
+    if q.dtype != torch.float8_e4m3fn or k.dtype != torch.float8_e4m3fn:
+        raise TypeError("q and k must be torch.float8_e4m3fn")
+    if weights.dtype != torch.float32:
+        raise TypeError("weights must be float32 to preserve FP32 reduction semantics")
+    if q_scale_raw.dtype != torch.int32 or k_scale_raw.dtype != torch.int32:
+        raise TypeError("q_scale_raw and k_scale_raw must be packed int32 E8M0 scales")
+    if out.dtype != torch.float32:
+        raise TypeError("out must be float32")
+    if q.ndim != 3 or tuple(q.shape[1:]) != (32, 128):
+        raise ValueError(f"q must have shape (rows, 32, 128), got {tuple(q.shape)}")
+    rows = int(q.shape[0])
+    if k.ndim != 2 or int(k.shape[1]) != 128:
+        raise ValueError(f"k must have shape (blocks, 128), got {tuple(k.shape)}")
+    blocks = int(k.shape[0])
+    expected_shapes = (
+        (weights, "weights", (rows, 32)),
+        (q_scale_raw, "q_scale_raw", (rows, 32)),
+        (k_scale_raw, "k_scale_raw", (blocks,)),
+        (out, "out", (rows, blocks)),
+    )
+    for tensor, name, shape in expected_shapes:
+        if tuple(tensor.shape) != shape:
+            raise ValueError(f"{name} must have shape {shape}, got {tuple(tensor.shape)}")
+    tensors = (q, k, weights, q_scale_raw, k_scale_raw, out)
+    if any(not tensor.is_cuda or tensor.device != q.device for tensor in tensors):
+        raise ValueError("all tensors must be on the same CUDA device")
+    for tensor, name in (
+        (q, "q"),
+        (k, "k"),
+        (weights, "weights"),
+        (q_scale_raw, "q_scale_raw"),
+        (k_scale_raw, "k_scale_raw"),
+        (out, "out"),
+    ):
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous, got strides {tuple(tensor.stride())}")
+        if tensor.data_ptr() % 16:
+            raise ValueError(f"{name} must be 16-byte aligned")
+    if rows == 0 or rows % IndexerScorePersistentSm100Mxfp8.BLOCK_Q:
+        raise ValueError("rows must be positive and divisible by 4")
+    if blocks == 0 or blocks % IndexerScorePersistentSm100Mxfp8.SPLIT_KV:
+        raise ValueError("blocks must be positive and divisible by 256")
+
+    q_flat = q.view(rows * 32, 128)
+    weights_flat = weights.view(rows * 32)
+    q_scale_flat = q_scale_raw.view(rows * 32)
+    gpu_arch = gpu_arch_flag(q.device)
+    num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    compile_key = (
+        "persistent_mxfp8_h32_d128",
+        q.device.index,
+        gpu_arch,
+        num_sms,
+    )
+    with _torch_stream_context(current_stream, q.device):
+        if compile_key not in _dense_indexer_score_persistent_mxfp8.compile_cache:
+            kernel = IndexerScorePersistentSm100Mxfp8(num_sms=num_sms)
+            _dense_indexer_score_persistent_mxfp8.compile_cache[compile_key] = cute.compile(
+                kernel,
+                to_cute_tensor(q_flat),
+                to_cute_tensor(q_scale_flat),
+                to_cute_tensor(k),
+                to_cute_tensor(k_scale_raw),
+                to_cute_tensor(weights_flat),
+                to_cute_tensor(out),
+                current_stream,
+                options=compile_options("--opt-level 3", gpu_arch=gpu_arch),
+            )
+
+        with torch.cuda.nvtx.range("dense_indexer_score_persistent_mxfp8"):
+            _dense_indexer_score_persistent_mxfp8.compile_cache[compile_key](
+                q_flat,
+                q_scale_flat,
+                k,
+                k_scale_raw,
+                weights_flat,
+                out,
+                current_stream,
+            )
+    return out
+
+
+_dense_indexer_score_persistent_mxfp8.compile_cache = {}
 
 
 # Execute-path contract checks (Rule 1 / R5): raise, never .contiguous() / .to(dtype).
