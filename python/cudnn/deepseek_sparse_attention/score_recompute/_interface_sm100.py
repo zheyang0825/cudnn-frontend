@@ -95,7 +95,8 @@ def _dense_indexer_score_persistent_mxfp8(
         current_stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
     else:
         current_stream = _resolve_stream(current_stream)
-    device_index = q.device.index
+    device = q.device
+    device_index = device.index
     capability, gpu_arch, num_sms = _persistent_mxfp8_device_config(device_index)
     if capability != (10, 0):
         raise NotImplementedError("persistent MXFP8 scorer currently requires SM100")
@@ -107,35 +108,28 @@ def _dense_indexer_score_persistent_mxfp8(
         raise TypeError("q_scale_raw and k_scale_raw must be packed int32 E8M0 scales")
     if out.dtype != torch.float32:
         raise TypeError("out must be float32")
-    if q.ndim != 3 or tuple(q.shape[1:]) != (32, 128):
+    if q.ndim != 3:
         raise ValueError(f"q must have shape (rows, 32, 128), got {tuple(q.shape)}")
     rows = int(q.shape[0])
-    if k.ndim != 2 or int(k.shape[1]) != 128:
+    if k.ndim != 2:
         raise ValueError(f"k must have shape (blocks, 128), got {tuple(k.shape)}")
     blocks = int(k.shape[0])
-    expected_shapes = (
+    tensor_specs = (
+        (q, "q", (rows, 32, 128)),
+        (k, "k", (blocks, 128)),
         (weights, "weights", (rows, 32)),
         (q_scale_raw, "q_scale_raw", (rows, 32)),
         (k_scale_raw, "k_scale_raw", (blocks,)),
         (out, "out", (rows, blocks)),
     )
-    for tensor, name, shape in expected_shapes:
-        if tuple(tensor.shape) != shape:
+    for tensor, name, shape in tensor_specs:
+        if tensor.shape != shape:
             raise ValueError(f"{name} must have shape {shape}, got {tuple(tensor.shape)}")
-    tensors = (q, k, weights, q_scale_raw, k_scale_raw, out)
-    if any(not tensor.is_cuda or tensor.device != q.device for tensor in tensors):
-        raise ValueError("all tensors must be on the same CUDA device")
-    for tensor, name in (
-        (q, "q"),
-        (k, "k"),
-        (weights, "weights"),
-        (q_scale_raw, "q_scale_raw"),
-        (k_scale_raw, "k_scale_raw"),
-        (out, "out"),
-    ):
+        if tensor.device != device:
+            raise ValueError("all tensors must be on the same CUDA device")
         if not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous, got strides {tuple(tensor.stride())}")
-        if tensor.data_ptr() % 16:
+        if tensor.data_ptr() & 15:
             raise ValueError(f"{name} must be 16-byte aligned")
     if rows == 0 or rows % IndexerScorePersistentSm100Mxfp8.BLOCK_Q:
         raise ValueError("rows must be positive and divisible by 4")
