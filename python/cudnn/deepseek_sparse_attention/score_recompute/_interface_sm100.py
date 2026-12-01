@@ -142,9 +142,6 @@ def _dense_indexer_score_persistent_mxfp8(
     if blocks == 0 or blocks % IndexerScorePersistentSm100Mxfp8.SPLIT_KV:
         raise ValueError("blocks must be positive and divisible by 256")
 
-    q_flat = q.view(rows * 32, 128)
-    weights_flat = weights.view(rows * 32)
-    q_scale_flat = q_scale_raw.view(rows * 32)
     compile_key = (
         "persistent_mxfp8_h32_d128",
         device_index,
@@ -157,11 +154,11 @@ def _dense_indexer_score_persistent_mxfp8(
             kernel = IndexerScorePersistentSm100Mxfp8(num_sms=num_sms)
             compiled = cute.compile(
                 kernel,
-                to_cute_tensor(q_flat),
-                to_cute_tensor(q_scale_flat),
+                to_cute_tensor(q),
+                to_cute_tensor(q_scale_raw),
                 to_cute_tensor(k),
                 to_cute_tensor(k_scale_raw),
-                to_cute_tensor(weights_flat),
+                to_cute_tensor(weights),
                 to_cute_tensor(out),
                 current_stream,
                 options=compile_options("--opt-level 3", gpu_arch=gpu_arch),
@@ -169,11 +166,11 @@ def _dense_indexer_score_persistent_mxfp8(
         _dense_indexer_score_persistent_mxfp8.compile_cache[compile_key] = compiled
 
     compiled(
-        q_flat,
-        q_scale_flat,
+        q,
+        q_scale_raw,
         k,
         k_scale_raw,
-        weights_flat,
+        weights,
         out,
         current_stream,
     )

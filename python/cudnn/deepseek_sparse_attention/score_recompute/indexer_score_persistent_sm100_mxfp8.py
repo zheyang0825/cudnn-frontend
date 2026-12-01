@@ -105,8 +105,23 @@ class IndexerScorePersistentSm100Mxfp8:
         if const_expr(self.weight_dtype != cutlass.Float32):
             raise TypeError("persistent MXFP8 scorer requires FP32 weights")
 
-        num_q_tokens = cute.size(mQ.shape[0]) // self.HEADS
+        num_q_tokens = cute.size(mQ.shape[0])
         num_kv_tokens = cute.size(mK.shape[0])
+        mQ = cute.make_tensor(
+            mQ.iterator,
+            cute.make_layout(
+                (num_q_tokens * self.HEADS, self.HEAD_DIM),
+                stride=(self.HEAD_DIM, 1),
+            ),
+        )
+        mQScale = cute.make_tensor(
+            mQScale.iterator,
+            cute.make_layout((num_q_tokens * self.HEADS,), stride=(1,)),
+        )
+        mWeights = cute.make_tensor(
+            mWeights.iterator,
+            cute.make_layout((num_q_tokens * self.HEADS,), stride=(1,)),
+        )
 
         q_major = LayoutEnum.from_tensor(mQ).mma_major_mode()
         k_major = LayoutEnum.from_tensor(mK).mma_major_mode()
