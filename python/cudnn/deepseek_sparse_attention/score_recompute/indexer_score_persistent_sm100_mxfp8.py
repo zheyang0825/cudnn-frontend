@@ -626,13 +626,7 @@ class IndexerScorePersistentSm100Mxfp8:
             tScS = thr_tmem_load.partition_D(thr_mma.partition_C(cS))
             tSrS_shape = thr_tmem_load.partition_D(cute.make_identity_tensor(q_tmem_ref.shape)).shape
             tSrS = cute.make_rmem_tensor(tSrS_shape, Float32)
-            rWeights = cute.make_rmem_tensor(
-                cute.make_layout(
-                    (self.BLOCK_Q, self.HEADS),
-                    stride=(self.HEADS, 1),
-                ),
-                Float32,
-            )
+            rWeights = cute.make_rmem_tensor((self.Q_ROWS,), Float32)
 
             while q_block < num_q_blocks:
                 q_handle = q_consumer.wait_and_advance()
@@ -640,9 +634,7 @@ class IndexerScorePersistentSm100Mxfp8:
                     sWeights.iterator + q_handle.index * self.Q_ROWS,
                     cute.make_layout((self.Q_ROWS,)),
                 )
-                for qi in cutlass.range_constexpr(self.BLOCK_Q):
-                    for head in cutlass.range_constexpr(self.HEADS):
-                        rWeights[qi, head] = sWeights_stage[qi * self.HEADS + head]
+                cute.autovec_copy(sWeights_stage, rWeights)
 
                 kv_split = Int32(0)
                 while kv_split < num_kv_splits:
@@ -677,6 +669,10 @@ class IndexerScorePersistentSm100Mxfp8:
                             idx1 = idx0 + 1
                             idx2 = idx0 + 2
                             idx3 = idx0 + 3
+                            w0 = qi * self.HEADS + idx0
+                            w1 = w0 + 1
+                            w2 = w0 + 2
+                            w3 = w0 + 3
                             a0 = tSrS[idx0]
                             a1 = tSrS[idx1]
                             a2 = tSrS[idx2]
@@ -691,12 +687,12 @@ class IndexerScorePersistentSm100Mxfp8:
                             )
                             sum0 = fma_packed_f32x2(
                                 relu2_01,
-                                (rWeights[qi, idx0], rWeights[qi, idx1]),
+                                (rWeights[w0], rWeights[w1]),
                                 sum0,
                             )
                             sum1 = fma_packed_f32x2(
                                 relu2_23,
-                                (rWeights[qi, idx2], rWeights[qi, idx3]),
+                                (rWeights[w2], rWeights[w3]),
                                 sum1,
                             )
                         reduced = add_packed_f32x2(sum0, sum1)
